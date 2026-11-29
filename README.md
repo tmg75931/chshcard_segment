@@ -14,10 +14,18 @@
 python scripts/verify_raw_data.py
 ```
 
-### 3. 제출 파일 검증
+### 3. GPU-First v2 전체 파이프라인 실행 (RTX 4060 CUDA + 24T CPU)
+원본 데이터 배치 완료 후, 전처리(`folds` → `base` → `fg_001~003`)부터 GPU GBDT(`exp_008a~010b`), 240만 행 월별 패널(`exp_011`), PyTorch `bf16` 딥러닝(`exp_012~013`), VIP 스페셜리스트 v2(`exp_014`), 최종 메타 앙상블(`exp_015`) 및 7단계 제출 검증까지 한 번에 실행합니다:
+```powershell
+.venv\Scripts\python.exe scripts/run_gpu_v2_pipeline.py
+# 또는 1차 마일스톤(fg_003 + GPU GBDT + VIP v2 + 앙상블)만 우선 실행:
+.venv\Scripts\python.exe scripts/run_gpu_v2_pipeline.py --milestone1
+```
+
+### 4. 제출 파일 검증
 제출용 CSV를 생성한 뒤에는 데이콘 업로드 전 반드시 검증 게이트를 실행합니다 (일일 제출 최대 5회):
 ```powershell
-python scripts/validate_submission.py submissions/<파일명>.csv
+.venv\Scripts\python.exe scripts/validate_submission.py submissions/<파일명>.csv
 ```
 
 ## 핵심 문서 바로가기

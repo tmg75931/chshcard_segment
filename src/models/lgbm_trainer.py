@@ -1,8 +1,8 @@
-"""고정 5-Fold 메모리 안전 LightGBM 학습기 (Fold 단위 체크포인트 Resume 및 무누수 피처 선택 지원).
+"""고정 5-Fold 고사양 LightGBM 학습기 (층화 내부 TE, 다중 시드, 무누수 Extreme-Tail 축, 체크포인트 Resume).
 
 불변 규칙 준수:
 - 모든 분할은 data/processed/folds.parquet (고객 ID 단위 고정 5-Fold) 사용
-- 빈도/타겟 인코딩, 베이스 피처 가지치기, 후처리 승수 탐색은 오직 각 Fold의 Train 내부에서만 fit
+- 층화 내부 타겟 인코딩, Extreme-Tail 축 통계량, 피처 선택, 후처리 승수는 오직 각 Fold Train 내부에서만 fit
 - 중단 후 재실행 시 이미 완료된 Fold 모델을 로드하여 즉시 이어서 학습(Checkpoint Resume)
 """
 
@@ -19,10 +19,19 @@ import lightgbm as lgb
 import numpy as np
 import pandas as pd
 import pyarrow.parquet as pq
+from sklearn.model_selection import KFold, StratifiedKFold
 
-from src.evaluation.metrics import evaluate_predictions, format_metrics_summary
+from src.evaluation.metrics import (
+    evaluate_predictions,
+    evaluate_probabilities,
+    format_metrics_summary,
+    format_prob_summary,
+)
 from src.evaluation.postprocess import nested_oof_postprocess
+from src.features.forensics_and_wide import compute_fold_peer_and_manifold_features
+from src.features.vip_and_trajectory import compute_fold_tail_axis_features
 from src.utils.config import get_process_memory_mb, load_config, resolve_path, set_seed
+from src.utils.hardware import get_recommended_cpu_threads
 
 
 def fit_fold_smoothed_target_encoding(
@@ -31,8 +40,10 @@ def fit_fold_smoothed_target_encoding(
     x_va_cat: np.ndarray,
     x_te_cat: np.ndarray,
     smoothing: float = 25.0,
+    n_inner_splits: int = 5,
+    seed: int = 42,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """단일 Fold 내부에서만 다중 클래스 스무딩 타겟 인코딩 통계량을 계산하여 변환 (Zero Leakage)."""
+    """단일 Fold 내부에서 층화(Stratified) Out-Of-Fold 다중 클래스 스무딩 타겟 인코딩 수행 (Zero Leakage)."""
     n_tr, n_cols = x_tr_cat.shape
     target_classes = [0, 1, 2, 3]
     n_out = n_cols * len(target_classes)
@@ -42,13 +53,22 @@ def fit_fold_smoothed_target_encoding(
     va_encoded = np.zeros((len(x_va_cat), n_out), dtype=np.float32)
     te_encoded = np.zeros((len(x_te_cat), n_out), dtype=np.float32)
 
-    rng = np.random.default_rng(42)
-    inner_folds = rng.integers(0, 4, size=n_tr)
+    # 초소수 클래스(B=19명 등)가 내부 폴드에 균등 배분되도록 StratifiedKFold 우선 적용
+    _, cls_counts = np.unique(y_tr, return_counts=True)
+    min_cnt = int(cls_counts.min()) if len(cls_counts) > 0 else 0
+    if min_cnt >= 2:
+        actual_splits = min(n_inner_splits, min_cnt)
+        splitter = StratifiedKFold(n_splits=actual_splits, shuffle=True, random_state=seed)
+        inner_splits = list(splitter.split(np.zeros(n_tr, dtype=np.int8), y_tr))
+    else:
+        actual_splits = min(n_inner_splits, max(2, n_tr))
+        splitter = KFold(n_splits=actual_splits, shuffle=True, random_state=seed)
+        inner_splits = list(splitter.split(np.zeros(n_tr, dtype=np.int8)))
 
     for j in range(n_cols):
-        col_tr = x_tr_cat[:, j].astype(np.int32)
-        col_va = x_va_cat[:, j].astype(np.int32)
-        col_te = x_te_cat[:, j].astype(np.int32)
+        col_tr = np.nan_to_num(x_tr_cat[:, j], nan=-1.0).astype(np.int32)
+        col_va = np.nan_to_num(x_va_cat[:, j], nan=-1.0).astype(np.int32)
+        col_te = np.nan_to_num(x_te_cat[:, j], nan=-1.0).astype(np.int32)
 
         shift = 1
         max_cat = int(max(col_tr.max(initial=-1), col_va.max(initial=-1), col_te.max(initial=-1))) + shift + 1
@@ -56,18 +76,16 @@ def fit_fold_smoothed_target_encoding(
         c_va_s = np.clip(col_va + shift, 0, max_cat - 1)
         c_te_s = np.clip(col_te + shift, 0, max_cat - 1)
 
-        for inf in range(4):
-            in_tr = inner_folds != inf
-            in_va = inner_folds == inf
-            cnts = np.bincount(c_tr_s[in_tr], minlength=max_cat).astype(np.float32)
+        for in_tr_idx, in_va_idx in inner_splits:
+            cnts = np.bincount(c_tr_s[in_tr_idx], minlength=max_cat).astype(np.float32)
             for k_idx, cls_id in enumerate(target_classes):
                 pos = np.bincount(
-                    c_tr_s[in_tr],
-                    weights=(y_tr[in_tr] == cls_id).astype(np.float32),
+                    c_tr_s[in_tr_idx],
+                    weights=(y_tr[in_tr_idx] == cls_id).astype(np.float32),
                     minlength=max_cat,
                 )
                 enc_map = (pos + smoothing * priors[k_idx]) / (cnts + smoothing)
-                tr_encoded[in_va, j * len(target_classes) + k_idx] = enc_map[c_tr_s[in_va]]
+                tr_encoded[in_va_idx, j * len(target_classes) + k_idx] = enc_map[c_tr_s[in_va_idx]]
 
         full_cnts = np.bincount(c_tr_s, minlength=max_cat).astype(np.float32)
         for k_idx, cls_id in enumerate(target_classes):
@@ -81,6 +99,19 @@ def fit_fold_smoothed_target_encoding(
             te_encoded[:, j * len(target_classes) + k_idx] = enc_map[c_te_s]
 
     return tr_encoded, va_encoded, te_encoded
+
+
+def prior_recalibrate_multiclass(
+    probs: np.ndarray,
+    true_priors: np.ndarray,
+    eff_priors: np.ndarray,
+) -> np.ndarray:
+    """클래스 가중치로 학습된 다중 클래스 확률을 원래 모집단 사전확률로 베이즈 역보정."""
+    p = np.clip(probs.astype(np.float64), 1e-8, 1.0)
+    ratio = np.clip(true_priors, 1e-8, 1.0) / np.clip(eff_priors, 1e-8, 1.0)
+    cal = p * ratio.reshape(1, -1)
+    cal /= np.sum(cal, axis=1, keepdims=True)
+    return cal.astype(np.float32)
 
 
 def load_feature_matrix(
@@ -145,11 +176,15 @@ def train_lgbm_cv(
     ref_base_exp_id: str | None = None,
     n_base_cols_count: int = 2060,
     top_k_base_features: int | None = None,
+    top_k_total_features: int | None = None,
     sample_weight_power: float = 0.0,
-    num_boost_round: int = 1400,
-    early_stopping_rounds: int = 75,
+    num_boost_round: int = 2400,
+    early_stopping_rounds: int = 100,
+    seeds: tuple[int, ...] = (42,),
+    add_tail_axes: bool = False,
+    add_peer_manifold: bool = False,
 ) -> dict[str, Any]:
-    """고정 5-Fold LightGBM 학습 (체크포인트 Resume + Fold 내부 무누수 피처 선택 포함)."""
+    """고정 5-Fold LightGBM 학습 (24스레드 활용, 다중 시드, 층화 TE, 무누수 Tail 축, Resume 지원)."""
     t0 = time.time()
     cfg = load_config()
     seed = int(cfg["project"]["seed"])
@@ -170,9 +205,7 @@ def train_lgbm_cv(
     x_test, feat_names_te = load_feature_matrix(test_paths, selected_cols=selected_cols)
     assert feat_names == feat_names_te, "Train/Test 피처 순서 불일치!"
     n_raw_feats = len(feat_names)
-    print(
-        f"  -> 로드 완료: Train {x_all.shape}, Test {x_test.shape} | RAM {get_process_memory_mb():.0f} MB"
-    )
+    print(f"  -> 로드 완료: Train {x_all.shape}, Test {x_test.shape} | RAM {get_process_memory_mb():.0f} MB")
 
     te_col_indices: list[int] = []
     if cat_cols_for_te:
@@ -185,19 +218,19 @@ def train_lgbm_cv(
         "metric": "multi_logloss",
         "boosting_type": "gbdt",
         "force_col_wise": True,
-        "max_bin": 127,
-        "learning_rate": 0.055,
+        "max_bin": 255,
+        "learning_rate": 0.03,
         "num_leaves": 63,
         "max_depth": 8,
-        "min_child_samples": 14,
+        "min_child_samples": 12,
         "min_child_weight": 1e-3,
-        "max_delta_step": 0.0,
+        "max_delta_step": 2.0,
         "subsample": 0.80,
         "subsample_freq": 1,
-        "colsample_bytree": 0.35,
-        "reg_alpha": 1.2,
-        "reg_lambda": 5.0,
-        "n_jobs": 6,
+        "colsample_bytree": 0.25,
+        "reg_alpha": 1.5,
+        "reg_lambda": 6.0,
+        "n_jobs": get_recommended_cpu_threads(max_threads=18),
         "random_state": seed,
         "verbose": -1,
     }
@@ -214,6 +247,21 @@ def train_lgbm_cv(
             for cls_lbl in ("A", "B", "C", "D"):
                 total_feat_names.append(f"{cname}__oof_te_{cls_lbl}")
 
+    tail_feat_names: list[str] = []
+    if add_tail_axes:
+        _, _, _, tail_feat_names = compute_fold_tail_axis_features(
+            x_all[:10], x_all[:10], x_test[:10], feat_names
+        )
+        total_feat_names.extend(tail_feat_names)
+
+    pm_feat_names: list[str] = []
+    if add_peer_manifold:
+        pm_sample_idx = np.concatenate([np.where(y_all == c)[0][:10] for c in range(5) if np.any(y_all == c)])
+        _, _, _, pm_feat_names = compute_fold_peer_and_manifold_features(
+            x_all[pm_sample_idx], y_all[pm_sample_idx], x_all[:10], x_test[:10], feat_names
+        )
+        total_feat_names.extend(pm_feat_names)
+
     gain_importances = np.zeros(len(total_feat_names), dtype=np.float64)
     split_importances = np.zeros(len(total_feat_names), dtype=np.float64)
     best_iters: list[int] = []
@@ -229,11 +277,23 @@ def train_lgbm_cv(
         y_tr = y_all[tr_idx]
         y_va = y_all[va_idx]
 
-        # Fold 내부 무누수 베이스 피처 선택 (해당 Fold 학습 모델의 Gain만 참조)
-        if ref_base_dir is not None and top_k_base_features is not None and n_raw_feats >= n_base_cols_count:
-            ref_b = lgb.Booster(model_file=str(ref_base_dir / f"lgbm_fold{fold_idx}.txt"))
-            base_gains = ref_b.feature_importance(importance_type="gain")[:n_base_cols_count]
-            del ref_b
+        # Fold 내부 무누수 피처 선택 (전체 top_k 또는 베이스 top_k)
+        if ref_base_dir is not None and top_k_total_features is not None and top_k_total_features < n_raw_feats:
+            ref_gain_npy = ref_base_dir / f"fold{fold_idx}_gains.npy"
+            if ref_gain_npy.exists():
+                all_g = np.load(ref_gain_npy)[:n_raw_feats]
+                raw_col_idx = np.sort(np.argsort(all_g)[::-1][:top_k_total_features])
+            else:
+                raw_col_idx = np.arange(n_raw_feats, dtype=np.int64)
+        elif ref_base_dir is not None and top_k_base_features is not None and n_raw_feats >= n_base_cols_count:
+            ref_gain_npy = ref_base_dir / f"fold{fold_idx}_gains.npy"
+            if ref_gain_npy.exists():
+                base_gains = np.load(ref_gain_npy)[:n_base_cols_count]
+            else:
+                ref_txt = ref_base_dir / f"lgbm_fold{fold_idx}.txt"
+                ref_b = lgb.Booster(model_str=ref_txt.read_text(encoding="utf-8"))
+                base_gains = ref_b.feature_importance(importance_type="gain")[:n_base_cols_count]
+                del ref_b
             sel_base = np.sort(np.argsort(base_gains)[::-1][:top_k_base_features])
             eng_idx = np.arange(n_base_cols_count, n_raw_feats, dtype=np.int64)
             raw_col_idx = np.concatenate([sel_base, eng_idx])
@@ -241,56 +301,17 @@ def train_lgbm_cv(
             raw_col_idx = np.arange(n_raw_feats, dtype=np.int64)
 
         n_te_feats = len(te_col_indices) * 4
-        te_global_idx = np.arange(n_raw_feats, n_raw_feats + n_te_feats, dtype=np.int64)
-        global_feat_idx = np.concatenate([raw_col_idx, te_global_idx]) if n_te_feats > 0 else raw_col_idx
+        n_tail_feats = len(tail_feat_names)
+        n_pm_feats = len(pm_feat_names)
+        extra_global_idx = np.arange(n_raw_feats, n_raw_feats + n_te_feats + n_tail_feats + n_pm_feats, dtype=np.int64)
+        global_feat_idx = (
+            np.concatenate([raw_col_idx, extra_global_idx]) if len(extra_global_idx) > 0 else raw_col_idx
+        )
 
-        model_file = artifacts_dir / f"lgbm_fold{fold_idx}.txt"
-        gains_file = artifacts_dir / f"fold{fold_idx}_gains.npy"
-
-        if model_file.exists() and model_file.stat().st_size > 10_000:
-            # 이미 완료된 Fold 체크포인트 즉시 복원!
-            booster = lgb.Booster(model_file=str(model_file))
-            x_va = x_all[va_idx][:, raw_col_idx]
-            if te_col_indices:
-                _, va_te, test_te = fit_fold_smoothed_target_encoding(
-                    x_all[tr_idx][:, te_col_indices],
-                    y_tr,
-                    x_all[va_idx][:, te_col_indices],
-                    x_test[:, te_col_indices],
-                )
-                x_va = np.hstack([x_va, va_te])
-                x_te_fold = np.hstack([x_test[:, raw_col_idx], test_te])
-                del va_te, test_te
-            else:
-                x_te_fold = x_test[:, raw_col_idx]
-
-            best_it = booster.current_iteration()
-            best_iters.append(int(best_it))
-            val_pred = booster.predict(x_va).astype(np.float32)
-            oof_probs[va_idx] = val_pred
-            test_probs += booster.predict(x_te_fold).astype(np.float32) / 5.0
-
-            f_gain = booster.feature_importance(importance_type="gain")
-            f_split = booster.feature_importance(importance_type="split")
-            gain_importances[global_feat_idx] += f_gain / 5.0
-            split_importances[global_feat_idx] += f_split / 5.0
-
-            full_raw_gains = np.zeros(n_raw_feats, dtype=np.float64)
-            full_raw_gains[raw_col_idx] = f_gain[: len(raw_col_idx)]
-            np.save(gains_file, full_raw_gains)
-
-            fold_raw_m = evaluate_predictions(y_va, np.argmax(val_pred, axis=1))
-            print(
-                f"  [Fold {fold_idx} RESUMED] iter={best_it} | Raw Macro F1={fold_raw_m['macro_f1']:.5f} | "
-                f"{time.time()-f_t0:.1f}s | RAM {get_process_memory_mb():.0f} MB"
-            )
-            del x_va, x_te_fold, booster
-            gc.collect()
-            continue
-
-        # 신규 Fold 학습
-        x_tr = x_all[tr_idx][:, raw_col_idx]
-        x_va = x_all[va_idx][:, raw_col_idx]
+        # 보조 피처 구성 (층화 TE + Fold 내부 Tail 축)
+        tr_extras: list[np.ndarray] = []
+        va_extras: list[np.ndarray] = []
+        te_extras: list[np.ndarray] = []
 
         if te_col_indices:
             tr_te, va_te, test_te = fit_fold_smoothed_target_encoding(
@@ -298,68 +319,134 @@ def train_lgbm_cv(
                 y_tr,
                 x_all[va_idx][:, te_col_indices],
                 x_test[:, te_col_indices],
+                seed=seed + fold_idx * 13,
             )
-            x_tr = np.hstack([x_tr, tr_te])
-            x_va = np.hstack([x_va, va_te])
-            x_te_fold = np.hstack([x_test[:, raw_col_idx], test_te])
-            del tr_te, va_te, test_te
-        else:
-            x_te_fold = None
+            tr_extras.append(tr_te)
+            va_extras.append(va_te)
+            te_extras.append(test_te)
 
+        if add_tail_axes and n_tail_feats > 0:
+            t_tr, t_va, t_te, _ = compute_fold_tail_axis_features(
+                x_all[tr_idx], x_all[va_idx], x_test, feat_names
+            )
+            tr_extras.append(t_tr)
+            va_extras.append(t_va)
+            te_extras.append(t_te)
+
+        if add_peer_manifold and n_pm_feats > 0:
+            pm_tr, pm_va, pm_te, _ = compute_fold_peer_and_manifold_features(
+                x_all[tr_idx], y_tr, x_all[va_idx], x_test, feat_names
+            )
+            if pm_tr.shape[1] > 0:
+                tr_extras.append(pm_tr)
+                va_extras.append(pm_va)
+                te_extras.append(pm_te)
+
+        x_va = np.hstack([x_all[va_idx][:, raw_col_idx]] + va_extras) if va_extras else x_all[va_idx][:, raw_col_idx]
+        x_te_fold = np.hstack([x_test[:, raw_col_idx]] + te_extras) if te_extras else x_test[:, raw_col_idx]
+        del va_extras, te_extras
+
+        cls_cnts = np.bincount(y_tr, minlength=5).astype(np.float64)
+        true_priors = cls_cnts / cls_cnts.sum()
         tr_weights = None
+        eff_priors = true_priors
         if sample_weight_power > 0.0:
-            cls_cnts = np.bincount(y_tr, minlength=5).astype(np.float64)
-            inv_w = (len(y_tr) / (5.0 * cls_cnts)) ** sample_weight_power
+            inv_w = (len(y_tr) / (5.0 * np.maximum(cls_cnts, 1.0))) ** sample_weight_power
             tr_weights = inv_w[y_tr].astype(np.float32)
+            eff_w = cls_cnts * inv_w
+            eff_priors = eff_w / eff_w.sum()
 
-        fold_params = dict(default_params)
-        fold_params["random_state"] = seed + fold_idx * 17
+        fold_val_pred = np.zeros((len(va_idx), 5), dtype=np.float64)
+        fold_te_pred = np.zeros((len(x_test), 5), dtype=np.float64)
+        fold_gain_acc = np.zeros(len(global_feat_idx), dtype=np.float64)
+        fold_split_acc = np.zeros(len(global_feat_idx), dtype=np.float64)
+        seed_iters: list[int] = []
 
-        dtrain = lgb.Dataset(x_tr, label=y_tr, weight=tr_weights, params=fold_params, free_raw_data=True)
-        dval = lgb.Dataset(x_va, label=y_va, reference=dtrain, params=fold_params, free_raw_data=True)
-        dtrain.construct()
-        dval.construct()
-        del x_tr
-        gc.collect()
-
-        booster = lgb.train(
-            fold_params,
-            dtrain,
-            num_boost_round=num_boost_round,
-            valid_sets=[dval],
-            callbacks=[
-                lgb.early_stopping(stopping_rounds=early_stopping_rounds, verbose=False),
-                lgb.log_evaluation(period=100),
-            ],
+        # 모든 시드 체크포인트 존재 시 즉시 Resume
+        all_exist = all(
+            (artifacts_dir / (f"lgbm_fold{fold_idx}.txt" if si == 0 else f"lgbm_fold{fold_idx}_s{si}.txt")).exists()
+            and (
+                artifacts_dir / (f"lgbm_fold{fold_idx}.txt" if si == 0 else f"lgbm_fold{fold_idx}_s{si}.txt")
+            ).stat().st_size
+            > 10_000
+            for si in range(len(seeds))
         )
 
-        best_it = booster.best_iteration
-        best_iters.append(int(best_it))
-        val_pred = booster.predict(x_va, num_iteration=best_it).astype(np.float32)
-        oof_probs[va_idx] = val_pred
+        if all_exist:
+            del tr_extras
+            for si in range(len(seeds)):
+                m_path = artifacts_dir / (f"lgbm_fold{fold_idx}.txt" if si == 0 else f"lgbm_fold{fold_idx}_s{si}.txt")
+                booster = lgb.Booster(model_str=m_path.read_text(encoding="utf-8"))
+                vp = booster.predict(x_va).astype(np.float32)
+                tp = booster.predict(x_te_fold).astype(np.float32)
+                if sample_weight_power > 0.0:
+                    vp = prior_recalibrate_multiclass(vp, true_priors, eff_priors)
+                    tp = prior_recalibrate_multiclass(tp, true_priors, eff_priors)
+                fold_val_pred += vp / len(seeds)
+                fold_te_pred += tp / len(seeds)
+                fold_gain_acc += booster.feature_importance(importance_type="gain") / len(seeds)
+                fold_split_acc += booster.feature_importance(importance_type="split") / len(seeds)
+                seed_iters.append(int(booster.current_iteration()))
+                del booster
+            status_tag = "RESUMED"
+        else:
+            x_tr = np.hstack([x_all[tr_idx][:, raw_col_idx]] + tr_extras) if tr_extras else x_all[tr_idx][:, raw_col_idx]
+            del tr_extras
+            gc.collect()
 
-        if x_te_fold is None:
-            x_te_fold = x_test[:, raw_col_idx]
-        test_probs += booster.predict(x_te_fold, num_iteration=best_it).astype(np.float32) / 5.0
+            for si, s_val in enumerate(seeds):
+                m_path = artifacts_dir / (f"lgbm_fold{fold_idx}.txt" if si == 0 else f"lgbm_fold{fold_idx}_s{si}.txt")
+                fold_params = dict(default_params)
+                fold_params["random_state"] = int(s_val) + fold_idx * 17 + si * 101
 
-        f_gain = booster.feature_importance(importance_type="gain")
-        f_split = booster.feature_importance(importance_type="split")
-        gain_importances[global_feat_idx] += f_gain / 5.0
-        split_importances[global_feat_idx] += f_split / 5.0
+                dtrain = lgb.Dataset(x_tr, label=y_tr, weight=tr_weights, params=fold_params, free_raw_data=True)
+                dval = lgb.Dataset(x_va, label=y_va, reference=dtrain, params=fold_params, free_raw_data=True)
+                booster = lgb.train(
+                    fold_params,
+                    dtrain,
+                    num_boost_round=num_boost_round,
+                    valid_sets=[dval],
+                    callbacks=[
+                        lgb.early_stopping(stopping_rounds=early_stopping_rounds, verbose=False),
+                        lgb.log_evaluation(period=200),
+                    ],
+                )
+                best_it = int(booster.best_iteration)
+                seed_iters.append(best_it)
+                vp = booster.predict(x_va, num_iteration=best_it).astype(np.float32)
+                tp = booster.predict(x_te_fold, num_iteration=best_it).astype(np.float32)
+                if sample_weight_power > 0.0:
+                    vp = prior_recalibrate_multiclass(vp, true_priors, eff_priors)
+                    tp = prior_recalibrate_multiclass(tp, true_priors, eff_priors)
+                fold_val_pred += vp / len(seeds)
+                fold_te_pred += tp / len(seeds)
+                fold_gain_acc += booster.feature_importance(importance_type="gain") / len(seeds)
+                fold_split_acc += booster.feature_importance(importance_type="split") / len(seeds)
+                m_path.write_text(booster.model_to_string(num_iteration=best_it), encoding="utf-8")
+                del dtrain, dval, booster
+                gc.collect()
+            del x_tr
+            status_tag = "TRAINED"
+
+        oof_probs[va_idx] = fold_val_pred.astype(np.float32)
+        test_probs += (fold_te_pred / 5.0).astype(np.float32)
+        np.save(artifacts_dir / f"fold{fold_idx}_test.npy", fold_te_pred.astype(np.float32))
+        best_iters.append(int(round(float(np.mean(seed_iters)))))
+
+        gain_importances[global_feat_idx] += fold_gain_acc / 5.0
+        split_importances[global_feat_idx] += fold_split_acc / 5.0
 
         full_raw_gains = np.zeros(n_raw_feats, dtype=np.float64)
-        full_raw_gains[raw_col_idx] = f_gain[: len(raw_col_idx)]
-        np.save(gains_file, full_raw_gains)
+        full_raw_gains[raw_col_idx] = fold_gain_acc[: len(raw_col_idx)]
+        np.save(artifacts_dir / f"fold{fold_idx}_gains.npy", full_raw_gains)
 
-        booster.save_model(str(model_file), num_iteration=best_it)
-
-        fold_raw_m = evaluate_predictions(y_va, np.argmax(val_pred, axis=1))
+        fold_raw_m = evaluate_predictions(y_va, np.argmax(fold_val_pred, axis=1))
         print(
-            f"  [Fold {fold_idx}] best_iter={best_it} | Raw Macro F1={fold_raw_m['macro_f1']:.5f} | "
+            f"  [Fold {fold_idx} {status_tag}] iter={best_iters[-1]} (seeds={len(seeds)}) | "
+            f"Raw Macro F1={fold_raw_m['macro_f1']:.5f} | "
             f"{time.time()-f_t0:.1f}s | RAM {get_process_memory_mb():.0f} MB"
         )
-
-        del x_va, x_te_fold, dtrain, dval, booster
+        del x_va, x_te_fold
         gc.collect()
 
     del x_all, x_test
@@ -380,20 +467,24 @@ def train_lgbm_cv(
     imp_df.to_csv(artifacts_dir / "feature_importance.csv", index=False, encoding="utf-8-sig")
 
     post_res = nested_oof_postprocess(oof_probs, y_all, folds, n_rounds=4, reg_strength=2e-5)
-    print("\n" + "=" * 88)
+    prob_res = evaluate_probabilities(y_all, oof_probs)
+    print("\n" + "=" * 92)
+    print(format_prob_summary(prob_res, prefix=f"{exp_id} PROB OOF"))
     print(format_metrics_summary(post_res["raw_metrics"], prefix=f"{exp_id} RAW OOF"))
     print(format_metrics_summary(post_res["nested_metrics"], prefix=f"{exp_id} NESTED-POST OOF"))
-    print(
-        f"  -> Consensus Multipliers (A..E): {[round(float(w), 4) for w in post_res['consensus_weights']]}"
-    )
-    print("=" * 88)
+    print(f"  -> Consensus Multipliers (A..E): {[round(float(w), 4) for w in post_res['consensus_weights']]}")
+    print("=" * 92)
 
     summary = {
         "exp_id": exp_id,
         "model_family": "LightGBM",
+        "seeds": list(seeds),
         "n_features_active_per_fold": int(len(global_feat_idx)),
         "best_iterations": best_iters,
         "mean_best_iteration": float(np.mean(best_iters)),
+        "oof_logloss": prob_res["oof_logloss"],
+        "brier_score": prob_res["brier_score"],
+        "class_pr_auc": prob_res["class_pr_auc"],
         "raw_macro_f1": post_res["raw_metrics"]["macro_f1"],
         "raw_class_f1": post_res["raw_metrics"]["class_f1"],
         "nested_macro_f1": post_res["nested_metrics"]["macro_f1"],
